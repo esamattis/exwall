@@ -4,6 +4,7 @@ use crate::BoxFuture;
 use rama::{
     Layer, Service,
     error::BoxError,
+    extensions::{Extensions, ExtensionsRef},
     http::{
         Request, Response, Version,
         client::{EasyHttpWebClient, HttpPooledConnectorConfig},
@@ -12,11 +13,18 @@ use rama::{
             required_header::AddRequiredRequestHeadersLayer,
         },
     },
+    net::{
+        address::SocketAddress, client::EstablishedClientConnection, conn::ConnectionHealthWatcher,
+        stream::SocketInfo,
+    },
     rt::Executor,
     service::BoxService,
     tls::client::TlsClientConfig,
 };
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// The most upstream connections the pool keeps, open or idle, across all origins.
 ///
@@ -30,6 +38,93 @@ const POOL_MAX_CONNECTIONS: usize = 4096;
 /// This stays below common server keep-alive timeouts, such as Apache's five
 /// seconds, so a request is rarely sent on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// What a request needs to know about its upstream connection after the fact.
+#[derive(Debug)]
+struct Recorded {
+    /// The connection's remote address, if the transport reported one.
+    peer: Option<SocketAddress>,
+    /// The health flag the connection pool checks before handing the connection out.
+    health: Arc<ConnectionHealthWatcher>,
+}
+
+/// The upstream connection that carries one request, once the client has one.
+///
+/// The proxy inserts one into a request's extensions before sending it, and the
+/// client records the connection it picks, new or pooled, before writing the
+/// request. When the upstream then fails to answer in time, the proxy can name the
+/// address it was waiting on and keep the pool from handing the connection out
+/// again. A request that never got a connection leaves it empty.
+///
+/// Only the address and the health flag are kept, never the connection's whole
+/// extension store, so a request cannot keep connection state alive.
+#[derive(Debug, Clone, Default, rama::extensions::Extension)]
+pub struct UpstreamConnection(Arc<Mutex<Option<Recorded>>>);
+
+impl UpstreamConnection {
+    /// Remember the address and health flag of the connection the request was handed.
+    fn record(&self, extensions: &Extensions) {
+        let recorded = Recorded {
+            peer: extensions.get_ref::<SocketInfo>().map(SocketInfo::peer_addr),
+            health: extensions.get_arc_or_insert(|| Arc::new(ConnectionHealthWatcher::default())),
+        };
+        *self.lock() = Some(recorded);
+    }
+
+    /// Lock the recorded connection, ignoring poisoning from a panicked holder.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Recorded>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the request was handed a connection.
+    pub fn is_connected(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// The remote address of the request's connection, if it has one.
+    pub fn peer(&self) -> Option<SocketAddress> {
+        self.lock().as_ref().and_then(|recorded| recorded.peer)
+    }
+
+    /// Keep the connection pool from handing the request's connection out again.
+    ///
+    /// A connection that did not answer in time may be dead without either side
+    /// having noticed, such as after a NAT or the server silently dropped it.
+    /// Requests already using it are not interrupted.
+    pub fn discard(&self) {
+        if let Some(recorded) = self.lock().as_ref() {
+            recorded.health.mark_broken();
+        }
+    }
+}
+
+/// A connector layer that records the connection each request is handed in the
+/// request's [`UpstreamConnection`], if it carries one.
+struct RecordConnection<S> {
+    /// The connector that picks or opens the connection.
+    inner: S,
+}
+
+impl<S, Body, Connection, Sent> Service<Request<Body>> for RecordConnection<S>
+where
+    S: Service<Request<Body>, Output = EstablishedClientConnection<Connection, Request<Sent>>>,
+    Body: Send + 'static,
+    Connection: ExtensionsRef + Send + 'static,
+    Sent: Send + 'static,
+{
+    type Output = S::Output;
+    type Error = S::Error;
+
+    /// Get a connection from the inner connector and record it for the request.
+    async fn serve(&self, request: Request<Body>) -> Result<Self::Output, Self::Error> {
+        let slot = request.extensions().get_ref::<UpstreamConnection>().cloned();
+        let established = self.inner.serve(request).await?;
+        if let Some(slot) = slot {
+            slot.record(established.conn.extensions());
+        }
+        Ok(established)
+    }
+}
 
 /// Sends authorized requests to their destinations.
 pub trait Upstream: Send + Sync {
@@ -65,6 +160,9 @@ impl HttpUpstream {
     /// Pooling happens after authorization, so it does not change which requests
     /// are allowed.
     ///
+    /// Both clients record the connection a request is handed in the request's
+    /// [`UpstreamConnection`] extension, if it has one.
+    ///
     /// The WebSocket client offers only `http/1.1` over TLS, because an HTTP/1.1
     /// upgrade cannot happen on HTTP/2, and it keeps the response's `Upgrade` and
     /// `Connection` headers, which the client needs to accept the handshake. It
@@ -90,6 +188,9 @@ impl HttpUpstream {
                 ..HttpPooledConnectorConfig::default()
             })
             .expect("the connection pool limits are non-zero")
+            .map_connector(|inner| RecordConnection {
+                inner,
+            })
             .build_client();
         let client = (
             MapResponseBodyLayer::new_boxed_streaming_body(),
@@ -109,6 +210,9 @@ impl HttpUpstream {
             )
             .with_default_http_connector(exec)
             .without_connection_pool()
+            .map_connector(|inner| RecordConnection {
+                inner,
+            })
             .build_client();
         let websocket = (
             MapResponseBodyLayer::new_boxed_streaming_body(),
@@ -184,5 +288,56 @@ mod tests {
             assert_eq!(&body[..], b"ok");
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    /// Send a GET for `url` that records its connection, and drain the response.
+    async fn send_recorded(upstream: &HttpUpstream, url: &str) -> UpstreamConnection {
+        let connection = UpstreamConnection::default();
+        let request = Request::builder().uri(url).body(Body::empty()).unwrap();
+        request.extensions().insert(connection.clone());
+        let response = upstream.send(request).await.unwrap();
+        response.into_body().collect().await.unwrap();
+        connection
+    }
+
+    /// A request to an upstream that accepts the connection but never answers still
+    /// records the connection, so a timeout can name the address it waited on.
+    #[tokio::test]
+    async fn records_connections_that_never_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                held.push(stream);
+            }
+        });
+        let upstream = HttpUpstream::new(Executor::default());
+        let connection = UpstreamConnection::default();
+        let request =
+            Request::builder().uri(format!("http://{address}/")).body(Body::empty()).unwrap();
+        request.extensions().insert(connection.clone());
+        let waited = tokio::time::timeout(Duration::from_millis(200), upstream.send(request)).await;
+        assert!(waited.is_err(), "the silent upstream answered");
+        assert!(connection.is_connected());
+        assert_eq!(connection.peer().unwrap().to_string(), address.to_string());
+    }
+
+    /// A request records its upstream address, and a discarded connection is not
+    /// handed out again.
+    #[tokio::test]
+    async fn records_and_discards_connections() {
+        let (url, accepted) = counting_server().await;
+        let upstream = HttpUpstream::new(Executor::default());
+        let first = send_recorded(&upstream, &url).await;
+        assert!(first.is_connected());
+        let peer = first.peer().unwrap();
+        assert!(url.contains(&peer.to_string()), "{peer} not in {url}");
+        send_recorded(&upstream, &url).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        first.discard();
+        send_recorded(&upstream, &url).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 }

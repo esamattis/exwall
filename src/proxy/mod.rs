@@ -2,6 +2,7 @@
 //! and HTTP/1.1 WebSocket relaying.
 
 mod authorize;
+mod idle;
 mod metered;
 mod original_dst;
 mod server;

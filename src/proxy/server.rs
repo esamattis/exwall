@@ -2,9 +2,10 @@
 
 use super::{
     authorize::{Target, apply_plan, authorize, authorize_connect, initial_event, record_plan},
+    idle::IdleBody,
     metered::MeteredBody,
     original_dst::redirected_destination,
-    upstream::Upstream,
+    upstream::{Upstream, UpstreamConnection},
     websocket::{self, Session, is_websocket_handshake},
 };
 use crate::{
@@ -53,8 +54,13 @@ use tokio::{
 
 /// Concurrent client connections.
 const CONNECTION_LIMIT: usize = 1024;
-/// The deadline for an upstream response's headers.
+/// The deadline for an upstream response's headers, including connecting.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an upstream may go without sending response body data.
+///
+/// This is generous so that long polls and quiet event streams are not cut off,
+/// while a response whose upstream stopped sending still ends eventually.
+const UPSTREAM_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a new connection may stay silent before its protocol is detected.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first byte of a TLS handshake record.
@@ -82,6 +88,16 @@ pub enum ProxyError {
     Serve(#[source] BoxError),
 }
 
+/// An upstream response with where it came from.
+struct Upstreamed {
+    /// The response, with its body still streaming.
+    response: Response,
+    /// The authorized host the request was sent to.
+    host: Host,
+    /// The upstream connection the response arrived on.
+    connection: UpstreamConnection,
+}
+
 /// The CONNECT authority and connection slot carried into the upgraded TLS connection.
 #[derive(Debug, Clone, rama::extensions::Extension)]
 struct Tunnel {
@@ -106,6 +122,8 @@ pub struct Proxy {
     exec: Executor,
     /// The deadline for an upstream response, including a WebSocket handshake.
     upstream_timeout: Duration,
+    /// How long an upstream response body may go without data before it is aborted.
+    body_idle_timeout: Duration,
     /// How long an open WebSocket may stay silent before it is dropped.
     idle_timeout: Duration,
 }
@@ -130,11 +148,52 @@ fn captured_response(
     reply
 }
 
-/// Record an upstream failure and answer the client with `502 Bad Gateway`.
-fn bad_gateway(event: &mut PendingEvent, failure: Failure, capture: Option<&Capture>) -> Response {
-    event.event().respond_http(StatusCode::BAD_GATEWAY.as_u16());
+/// Record an upstream failure and answer the client with a gateway error.
+///
+/// A timeout is answered with `504 Gateway Timeout` and any other failure with
+/// `502 Bad Gateway`.
+fn gateway_failure(
+    event: &mut PendingEvent,
+    failure: Failure,
+    capture: Option<&Capture>,
+) -> Response {
+    let (status, message) = match failure {
+        Failure::UpstreamTimeout => {
+            (StatusCode::GATEWAY_TIMEOUT, "upstream did not respond in time\n")
+        }
+        _ => (StatusCode::BAD_GATEWAY, "upstream request failed\n"),
+    };
+    event.event().respond_http(status.as_u16());
     event.event().fail(failure);
-    captured_response(StatusCode::BAD_GATEWAY, "upstream request failed\n", capture)
+    captured_response(status, message, capture)
+}
+
+/// Describe the request's upstream address for a log line.
+fn upstream_address(connection: &UpstreamConnection) -> String {
+    connection.peer().map(|peer| peer.to_string()).unwrap_or_else(|| "unknown".into())
+}
+
+/// Log an upstream that did not answer before the deadline and keep its
+/// connection, if it got one, out of the connection pool.
+///
+/// The warning says whether exwall was still connecting or had sent the request
+/// and was waiting for the response headers.
+fn report_timeout(host: &Host, connection: &UpstreamConnection, deadline: Duration) {
+    if connection.is_connected() {
+        connection.discard();
+        tracing::warn!(
+            domain = %host,
+            upstream = upstream_address(connection),
+            timeout = ?deadline,
+            "upstream sent no response headers before the deadline",
+        );
+    } else {
+        tracing::warn!(
+            domain = %host,
+            timeout = ?deadline,
+            "connecting to the upstream did not finish before the deadline",
+        );
+    }
 }
 
 /// Wait for both sides of a WebSocket handshake to hand over their connections.
@@ -215,6 +274,7 @@ impl Proxy {
             upstream,
             exec,
             upstream_timeout: UPSTREAM_TIMEOUT,
+            body_idle_timeout: UPSTREAM_BODY_IDLE_TIMEOUT,
             idle_timeout: websocket::IDLE_TIMEOUT,
         }
     }
@@ -280,36 +340,60 @@ impl Proxy {
             let recorder = capture.as_ref().map(|capture| capture.recorder(Side::Request));
             MeteredBody::wrap(body, stats.clone(), host.clone(), Direction::Up, recorder, None)
         });
-        let failure = match timeout(self.upstream_timeout, self.upstream.send(request)).await {
+        let connection = UpstreamConnection::default();
+        request.extensions().insert(connection.clone());
+        // Keep the pending request alive past a timeout until its connection is
+        // marked broken, so the pool cannot hand the connection out in between.
+        let mut send = self.upstream.send(request);
+        let failure = match timeout(self.upstream_timeout, &mut send).await {
             Ok(Ok(upstream)) if upstream.status() == StatusCode::SWITCHING_PROTOCOLS => {
-                tracing::warn!("upstream switched protocols without an upgrade offer");
+                tracing::warn!(
+                    domain = %host,
+                    upstream = upstream_address(&connection),
+                    "upstream switched protocols without an upgrade offer",
+                );
                 Failure::Upstream
             }
             Ok(Ok(upstream)) => {
-                return Ok(self.forward_response(upstream, &mut event, capture.as_ref(), host));
+                let response = Upstreamed {
+                    response: upstream,
+                    host,
+                    connection,
+                };
+                return Ok(self.forward_response(response, &mut event, capture.as_ref()));
             }
             Ok(Err(error)) => {
-                tracing::warn!(error = %ErrorChain(&*error), "upstream HTTP request failed");
+                tracing::warn!(
+                    domain = %host,
+                    upstream = upstream_address(&connection),
+                    error = %ErrorChain(&*error),
+                    "upstream HTTP request failed",
+                );
                 Failure::Upstream
             }
             Err(_) => {
-                tracing::warn!("upstream HTTP request timed out");
+                report_timeout(&host, &connection, self.upstream_timeout);
                 Failure::UpstreamTimeout
             }
         };
-        Ok(bad_gateway(&mut event, failure, capture.as_ref()))
+        Ok(gateway_failure(&mut event, failure, capture.as_ref()))
     }
 
     /// Return an upstream response to the client, metering and capturing its body.
     ///
-    /// The request stays pending until the response body ends or is abandoned.
+    /// The request stays pending until the response body ends or is abandoned. A
+    /// body whose upstream stops sending is aborted after the body idle timeout.
     fn forward_response(
         &self,
-        upstream: Response,
+        upstreamed: Upstreamed,
         event: &mut PendingEvent,
         capture: Option<&Capture>,
-        host: Host,
     ) -> Response {
+        let Upstreamed {
+            response: upstream,
+            host,
+            connection,
+        } = upstreamed;
         let status = upstream.status().as_u16();
         event.event().respond_http(status);
         let recorder = capture.map(|capture| {
@@ -318,7 +402,9 @@ impl Proxy {
         });
         let stats = self.sink.stats().clone();
         let clock = event.hand_off_clock();
+        let idle_timeout = self.body_idle_timeout;
         upstream.map(|body| {
+            let body = IdleBody::wrap(body, idle_timeout, host.clone(), connection);
             MeteredBody::wrap(body, stats, host, Direction::Down, recorder, Some(clock))
         })
     }
@@ -340,6 +426,8 @@ impl Proxy {
         let client_upgrade: BoxFuture<'static, _> = Box::pin(handle_upgrade(&request));
         let handshake = websocket::upstream_handshake(&request);
         drop(request);
+        let connection = UpstreamConnection::default();
+        handshake.extensions().insert(connection.clone());
         if let Some(capture) = &capture {
             capture.recorder(Side::Request).finish(true);
         }
@@ -359,24 +447,39 @@ impl Proxy {
                         });
                     }
                     Err(error) => {
-                        tracing::warn!(error = %ErrorChain(&error), "upstream WebSocket handshake failed");
+                        tracing::warn!(
+                            domain = %host,
+                            upstream = upstream_address(&connection),
+                            error = %ErrorChain(&error),
+                            "upstream WebSocket handshake failed",
+                        );
                         Failure::Upstream
                     }
                 }
             }
             Ok(Ok(upstream)) => {
-                return self.forward_response(upstream, &mut event, capture.as_ref(), host);
+                let response = Upstreamed {
+                    response: upstream,
+                    host,
+                    connection,
+                };
+                return self.forward_response(response, &mut event, capture.as_ref());
             }
             Ok(Err(error)) => {
-                tracing::warn!(error = %ErrorChain(&*error), "upstream WebSocket handshake failed");
+                tracing::warn!(
+                    domain = %host,
+                    upstream = upstream_address(&connection),
+                    error = %ErrorChain(&*error),
+                    "upstream WebSocket handshake failed",
+                );
                 Failure::Upstream
             }
             Err(_) => {
-                tracing::warn!("upstream WebSocket handshake timed out");
+                report_timeout(&host, &connection, self.upstream_timeout);
                 Failure::UpstreamTimeout
             }
         };
-        bad_gateway(&mut event, failure, capture.as_ref())
+        gateway_failure(&mut event, failure, capture.as_ref())
     }
 
     /// Return the upstream's `101` response to the client and relay the WebSocket in
@@ -642,6 +745,8 @@ mod tests {
         Fail,
         /// Never respond.
         Hang,
+        /// Respond with 200 and a body that sends one chunk, then nothing.
+        Stall,
     }
 
     /// An in-memory upstream recording the requests it receives.
@@ -702,6 +807,16 @@ mod tests {
                     }
                     Behaviour::Fail => Err(BoxError::from("connection refused")),
                     Behaviour::Hang => std::future::pending().await,
+                    Behaviour::Stall => {
+                        let frames = rama::futures::stream::once(async {
+                            Ok::<_, BoxError>(rama::http::body::Frame::data(
+                                rama::bytes::Bytes::from_static(b"partial"),
+                            ))
+                        })
+                        .chain(rama::futures::stream::pending());
+                        let body = rama::http::body::util::StreamBody::new(frames);
+                        Ok(Response::new(Body::new(body)))
+                    }
                 }
             })
         }
@@ -732,7 +847,7 @@ mod tests {
                         Ok(reply)
                     }
                     Behaviour::Fail => Err(BoxError::from("connection refused")),
-                    Behaviour::Hang => std::future::pending().await,
+                    Behaviour::Hang | Behaviour::Stall => std::future::pending().await,
                 }
             })
         }
@@ -885,18 +1000,32 @@ mod tests {
         assert_eq!(status, 403);
     }
 
-    /// Upstream failures and timeouts become 502 with a failure category.
+    /// Upstream failures become 502 and timeouts 504, with a failure category.
     #[tokio::test]
-    async fn maps_upstream_failures_to_bad_gateway() {
-        for (behaviour, failure) in
-            [(Behaviour::Fail, "UPSTREAM_FAILURE"), (Behaviour::Hang, "UPSTREAM_TIMEOUT")]
+    async fn maps_upstream_failures_to_gateway_errors() {
+        for (behaviour, status, failure) in
+            [(Behaviour::Fail, 502, "UPSTREAM_FAILURE"), (Behaviour::Hang, 504, "UPSTREAM_TIMEOUT")]
         {
             let (_directory, proxy, mut receiver, _upstream) = proxy(behaviour);
-            let (status, row) =
+            let (got, row) =
                 send(&proxy, &mut receiver, "http://allowed.test/allowed", false).await;
-            assert_eq!(status, 502);
-            assert!(row.ends_with(&format!(" 502 - {failure}")), "{row}");
+            assert_eq!(got, status);
+            assert!(row.ends_with(&format!(" {status} - {failure}")), "{row}");
         }
+    }
+
+    /// A response body whose upstream stops sending is aborted after the idle timeout.
+    #[tokio::test]
+    async fn aborts_stalled_response_bodies() {
+        let (_directory, mut proxy, _receiver, _upstream) = proxy(Behaviour::Stall);
+        proxy.body_idle_timeout = Duration::from_millis(50);
+        let request =
+            Request::builder().uri("http://allowed.test/allowed").body(Body::empty()).unwrap();
+        let reply = proxy.http(request, Target::default()).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let error = reply.into_body().collect().await.unwrap_err();
+        let message = ErrorChain(&error).to_string();
+        assert!(message.contains("no response body data"), "{message}");
     }
 
     /// Upstream error statuses pass through without a processing failure.

@@ -242,6 +242,13 @@ blocking was paused from the web UI. A trailing `x3`
 means the same request was repeated three times within a second. `ERROR` explains
 failures such as `UPSTREAM_TIMEOUT` or `UPSTREAM_FAILURE`.
 
+If an upstream sends no response headers within 60 seconds, including the time to
+connect, the client gets `504 Gateway Timeout` and the line shows
+`UPSTREAM_TIMEOUT`. Other upstream failures before the response starts get `502 Bad Gateway`. If an upstream
+stops sending a response body for 5 minutes, exwall aborts the response. In each
+case exwall's log has a warning naming the domain and, when exwall had connected,
+the upstream address.
+
 A WebSocket is logged once, with the protocol `ws` or `wss`, when it closes; the
 line carries the time it opened, so WebSocket lines can appear out of time order,
 and they are never merged with an `x` count. `ERROR` shows how it ended if neither side closed
