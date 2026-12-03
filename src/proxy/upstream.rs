@@ -3,6 +3,7 @@
 use crate::BoxFuture;
 use rama::{
     Layer, Service,
+    dns::client::LinuxDnsResolver,
     error::BoxError,
     extensions::{Extensions, ExtensionsRef},
     http::{
@@ -23,7 +24,7 @@ use rama::{
 };
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The most upstream connections the pool keeps, open or idle, across all origins.
@@ -38,6 +39,18 @@ const POOL_MAX_CONNECTIONS: usize = 4096;
 /// This stays below common server keep-alive timeouts, such as Apache's five
 /// seconds, so a request is rarely sent on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long one upstream DNS lookup may wait before failing.
+///
+/// Matches the DNS proxy's upstream deadline and sits above musl's five-second
+/// resolver retry window so a single dropped packet can still recover.
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long upstream DNS answers stay in the in-process cache.
+///
+/// Kept short so fast-rotating CDN addresses refresh promptly while still
+/// absorbing bursts when a local forwarder returns zero-TTL answers.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// What a request needs to know about its upstream connection after the fact.
 #[derive(Debug)]
@@ -118,10 +131,17 @@ where
     /// Get a connection from the inner connector and record it for the request.
     async fn serve(&self, request: Request<Body>) -> Result<Self::Output, Self::Error> {
         let slot = request.extensions().get_ref::<UpstreamConnection>().cloned();
+        let started = Instant::now();
         let established = self.inner.serve(request).await?;
+        let peer = established.conn.extensions().get_ref::<SocketInfo>().map(SocketInfo::peer_addr);
         if let Some(slot) = slot {
             slot.record(established.conn.extensions());
         }
+        tracing::debug!(
+            upstream = peer.map(|addr| addr.to_string()).unwrap_or_else(|| "unknown".into()),
+            elapsed_ms = started.elapsed().as_millis(),
+            "upstream connection ready",
+        );
         Ok(established)
     }
 }
@@ -136,6 +156,15 @@ pub trait Upstream: Send + Sync {
     /// A `101 Switching Protocols` response carries the pending upgraded connection
     /// in its extensions, ready for `rama::http::io::upgrade::handle_upgrade`.
     fn websocket(&self, request: Request) -> BoxFuture<'_, Result<Response, BoxError>>;
+}
+
+/// Build the shared upstream DNS resolver.
+///
+/// Uses Rama's Linux resolver so IPv4 and IPv6 lookups run independently rather
+/// than sharing a single `AF_UNSPEC` `getaddrinfo` call, with a ten-second
+/// timeout and a short in-process cache.
+fn upstream_dns_resolver() -> LinuxDnsResolver {
+    LinuxDnsResolver::builder().with_timeout(DNS_TIMEOUT).with_cache_ttl(DNS_CACHE_TTL).build()
 }
 
 /// The production clients: direct connections, verified TLS, and pooled connections.
@@ -168,9 +197,10 @@ impl HttpUpstream {
     /// `Connection` headers, which the client needs to accept the handshake. It
     /// never pools, because an upgraded connection cannot serve another request.
     pub fn new(exec: Executor) -> Self {
+        let dns = upstream_dns_resolver();
         let client = EasyHttpWebClient::connector_builder()
             .with_default_transport_connector()
-            .with_dns_address_resolver(rama::dns::client::TokioDnsResolver::default())
+            .with_dns_address_resolver(dns.clone())
             .without_tls_proxy_support()
             .without_proxy_support()
             .with_tls_support_using_rustls_and_default_http_version(
@@ -201,7 +231,7 @@ impl HttpUpstream {
         // The same connector, except that TLS offers only HTTP/1.1.
         let websocket = EasyHttpWebClient::connector_builder()
             .with_default_transport_connector()
-            .with_dns_address_resolver(rama::dns::client::TokioDnsResolver::default())
+            .with_dns_address_resolver(dns)
             .without_tls_proxy_support()
             .without_proxy_support()
             .with_tls_support_using_rustls_and_default_http_version(
@@ -339,5 +369,13 @@ mod tests {
         first.discard();
         send_recorded(&upstream, &url).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    /// The upstream DNS resolver uses the configured timeout and short cache TTL.
+    #[test]
+    fn configures_upstream_dns_resolver() {
+        let resolver = upstream_dns_resolver();
+        assert_eq!(resolver.timeout(), DNS_TIMEOUT);
+        assert_eq!(resolver.cache_ttl(), DNS_CACHE_TTL);
     }
 }

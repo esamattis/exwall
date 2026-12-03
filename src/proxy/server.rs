@@ -336,25 +336,38 @@ impl Proxy {
         }
         let stats = self.sink.stats().clone();
         let host = plan.host;
+        let method = request.method().clone();
         let request = request.map(|body| {
             let recorder = capture.as_ref().map(|capture| capture.recorder(Side::Request));
             MeteredBody::wrap(body, stats.clone(), host.clone(), Direction::Up, recorder, None)
         });
         let connection = UpstreamConnection::default();
         request.extensions().insert(connection.clone());
+        let started = Instant::now();
+        tracing::debug!(%method, domain = %host, "sending upstream HTTP request");
         // Keep the pending request alive past a timeout until its connection is
         // marked broken, so the pool cannot hand the connection out in between.
         let mut send = self.upstream.send(request);
         let failure = match timeout(self.upstream_timeout, &mut send).await {
             Ok(Ok(upstream)) if upstream.status() == StatusCode::SWITCHING_PROTOCOLS => {
                 tracing::warn!(
+                    %method,
                     domain = %host,
                     upstream = upstream_address(&connection),
+                    elapsed_ms = started.elapsed().as_millis(),
                     "upstream switched protocols without an upgrade offer",
                 );
                 Failure::Upstream
             }
             Ok(Ok(upstream)) => {
+                tracing::debug!(
+                    %method,
+                    domain = %host,
+                    upstream = upstream_address(&connection),
+                    status = upstream.status().as_u16(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "upstream HTTP response received",
+                );
                 let response = Upstreamed {
                     response: upstream,
                     host,
@@ -364,8 +377,10 @@ impl Proxy {
             }
             Ok(Err(error)) => {
                 tracing::warn!(
+                    %method,
                     domain = %host,
                     upstream = upstream_address(&connection),
+                    elapsed_ms = started.elapsed().as_millis(),
                     error = %ErrorChain(&*error),
                     "upstream HTTP request failed",
                 );
@@ -431,6 +446,7 @@ impl Proxy {
         if let Some(capture) = &capture {
             capture.recorder(Side::Request).finish(true);
         }
+        let started = Instant::now();
         let failure = match timeout(self.upstream_timeout, self.upstream.websocket(handshake)).await
         {
             Ok(Ok(mut upstream)) if upstream.status() == StatusCode::SWITCHING_PROTOCOLS => {
@@ -450,6 +466,7 @@ impl Proxy {
                         tracing::warn!(
                             domain = %host,
                             upstream = upstream_address(&connection),
+                            elapsed_ms = started.elapsed().as_millis(),
                             error = %ErrorChain(&error),
                             "upstream WebSocket handshake failed",
                         );
@@ -469,6 +486,7 @@ impl Proxy {
                 tracing::warn!(
                     domain = %host,
                     upstream = upstream_address(&connection),
+                    elapsed_ms = started.elapsed().as_millis(),
                     error = %ErrorChain(&*error),
                     "upstream WebSocket handshake failed",
                 );

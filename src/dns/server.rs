@@ -11,7 +11,11 @@ use crate::{
     telemetry::{EventSink, Failure, PendingEvent, RequestEvent},
 };
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -178,25 +182,52 @@ impl DnsService {
             event.event().respond_dns(ResponseCode::Refused);
             return Ok(error_response(&request, ResponseCode::Refused)?);
         }
+        let questions = event.event().url.clone();
+        let started = Instant::now();
         let exchange =
             timeout(self.upstream_timeout, self.upstream.exchange(wire, transport)).await;
+        let elapsed_ms = started.elapsed().as_millis();
         let failure = match exchange {
             Ok(Ok(reply)) => match validate_reply(&request, &reply) {
                 Some(parsed) => {
+                    tracing::debug!(
+                        questions = %questions,
+                        ?transport,
+                        rcode = ?parsed.response_code(),
+                        elapsed_ms,
+                        "DNS upstream answered",
+                    );
                     event.event().respond_dns(parsed.response_code());
                     return Ok(reply);
                 }
                 None => {
-                    tracing::warn!("DNS upstream returned a malformed or mismatched response");
+                    tracing::warn!(
+                        questions = %questions,
+                        ?transport,
+                        elapsed_ms,
+                        "DNS upstream returned a malformed or mismatched response",
+                    );
                     Failure::InvalidDnsReply
                 }
             },
             Ok(Err(error)) => {
-                tracing::warn!(%error, "DNS upstream failed");
+                tracing::warn!(
+                    questions = %questions,
+                    ?transport,
+                    elapsed_ms,
+                    %error,
+                    "DNS upstream failed",
+                );
                 Failure::Upstream
             }
             Err(_) => {
-                tracing::warn!("DNS upstream timed out");
+                tracing::warn!(
+                    questions = %questions,
+                    ?transport,
+                    elapsed_ms,
+                    timeout = ?self.upstream_timeout,
+                    "DNS upstream timed out",
+                );
                 Failure::UpstreamTimeout
             }
         };

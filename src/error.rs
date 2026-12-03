@@ -36,13 +36,25 @@ pub enum Error {
 /// Display an error followed by every underlying source, separated by colons.
 pub struct ErrorChain<'a>(pub &'a (dyn StdError + 'static));
 
+/// Report whether `wrapper` already embeds `source` at a recognized wrapper boundary.
+fn embeds_source(wrapper: &str, source: &str) -> bool {
+    wrapper == source
+        || wrapper.strip_suffix(source).is_some_and(|prefix| prefix.ends_with(": "))
+        || wrapper.strip_prefix(source).is_some_and(|suffix| suffix.starts_with(" | "))
+}
+
 impl fmt::Display for ErrorChain<'_> {
-    /// Render `outer: inner: root` without repeating transparent wrappers.
+    /// Render `outer: inner: root`, skipping sources already included in their wrapper's message.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)?;
+        let mut previous = self.0.to_string();
+        formatter.write_str(&previous)?;
         let mut current = self.0.source();
         while let Some(source) = current {
-            write!(formatter, ": {source}")?;
+            let text = source.to_string();
+            if !text.is_empty() && !embeds_source(&previous, &text) {
+                write!(formatter, ": {text}")?;
+                previous = text;
+            }
             current = source.source();
         }
         Ok(())
@@ -78,5 +90,42 @@ mod tests {
             })),
         };
         assert_eq!(ErrorChain(&error).to_string(), "outer: middle: root");
+    }
+
+    /// Skip source messages embedded at wrapper boundaries, without suppressing unrelated substrings.
+    #[test]
+    fn skips_sources_already_embedded_in_wrapper() {
+        let rama_style = Layer {
+            message: "dns timed out | \"tcp connector\" proxy_route=\"DIRECT\"",
+            source: Some(Box::new(Layer {
+                message: "dns timed out",
+                source: Some(Box::new(Layer {
+                    message: "deadline has elapsed",
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            ErrorChain(&rama_style).to_string(),
+            "dns timed out | \"tcp connector\" proxy_route=\"DIRECT\": deadline has elapsed"
+        );
+
+        let colon_wrapped = Layer {
+            message: "connect failed: dns timed out",
+            source: Some(Box::new(Layer {
+                message: "dns timed out",
+                source: None,
+            })),
+        };
+        assert_eq!(ErrorChain(&colon_wrapped).to_string(), "connect failed: dns timed out");
+
+        let incidental_substring = Layer {
+            message: "read /tmp/timeout.txt",
+            source: Some(Box::new(Layer {
+                message: "timeout",
+                source: None,
+            })),
+        };
+        assert_eq!(ErrorChain(&incidental_substring).to_string(), "read /tmp/timeout.txt: timeout");
     }
 }
