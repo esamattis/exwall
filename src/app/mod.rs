@@ -12,6 +12,7 @@ use crate::{
     config::{Config, LogLevel},
     error::{Error, ErrorChain},
     policy::{MissingDirectory, load_rules},
+    runtime::LogLevelHandle,
 };
 use clap::Parser;
 use std::process::ExitCode;
@@ -56,7 +57,6 @@ pub fn run(cli: &Cli) -> Result<(), Error> {
 }
 
 /// Initialize application logging at the configured level; `RUST_LOG` is deliberately ignored.
-pub fn init_logging(level: LogLevel) {
-    let filter = tracing_subscriber::EnvFilter::new(level.tracing_directive());
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
+pub fn init_logging(level: LogLevel) -> LogLevelHandle {
+    LogLevelHandle::init(level)
 }

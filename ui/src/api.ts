@@ -501,3 +501,17 @@ export function pauseBlocking(minutes: number): Promise<BlockingStatus> {
 export function resumeBlocking(): Promise<BlockingStatus> {
     return api<BlockingStatus>("blocking/resume", "POST", {});
 }
+
+/** Canonical application log levels supported by the runtime picker. */
+export type LogLevel = "debug" | "info" | "warning" | "error";
+
+/** The active application log level and the startup default restored on restart. */
+export interface LogLevelStatus {
+    level: LogLevel;
+    configured: LogLevel;
+}
+
+/** Change the active application log level in memory until the next restart. */
+export function setLogLevel(level: LogLevel): Promise<LogLevelStatus> {
+    return api<LogLevelStatus>("log-level", "PUT", { level });
+}

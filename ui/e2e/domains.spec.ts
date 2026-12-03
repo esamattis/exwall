@@ -1049,3 +1049,47 @@ test("blocking pauses for the chosen minutes, allows denied requests, and resume
     expect((await denied()).status).toBe(403);
     expect(await queryDns("127.0.0.1", fixture.dnsPort, "denied.test")).toBe(5);
 });
+
+test("log level picker switches the runtime log level without restarting", async ({
+    page,
+    protocolProxy: fixture,
+}) => {
+    const ui = `http://127.0.0.1:${fixture.uiPort}`;
+    expect((await page.request.get(`${ui}/api/log-level`)).status()).toBe(401);
+    expect(
+        (await page.request.put(`${ui}/api/log-level`, { data: { level: "debug" } })).status(),
+    ).toBe(401);
+
+    await loginBrowser(page, ui, "integration-password");
+    await page.goto(`${ui}/`);
+
+    const button = page.getByRole("button", { name: /Log: / });
+    await expect(button).toHaveText("Log: debug");
+    await button.click();
+
+    const picker = page.locator("#log-level-picker");
+    await expect(picker).toBeVisible();
+    await expect(picker.getByRole("radio", { name: /debug/ })).toHaveAttribute(
+        "aria-checked",
+        "true",
+    );
+
+    await picker.getByRole("radio", { name: /warning/ }).click();
+    await expect(page.getByText("Log level set to warning until restart.")).toBeVisible();
+    await expect(button).toHaveText("Log: warning");
+
+    const updated = await page.request.get(`${ui}/api/log-level`, {
+        headers: await sessionHeaders(page),
+    });
+    expect(await updated.json()).toEqual({ level: "warning", configured: "debug" });
+
+    await button.click();
+    await picker.getByRole("radio", { name: /debug/ }).click();
+    await expect(page.getByText("Log level reset to debug.")).toBeVisible();
+    await expect(button).toHaveText("Log: debug");
+
+    const reset = await page.request.get(`${ui}/api/log-level`, {
+        headers: await sessionHeaders(page),
+    });
+    expect(await reset.json()).toEqual({ level: "debug", configured: "debug" });
+});

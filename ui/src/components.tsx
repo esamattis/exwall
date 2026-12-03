@@ -116,6 +116,16 @@ export function PauseIcon(props: IconProps) {
     return <Icon {...props} paths={["M9 5v14", "M15 5v14"]} />;
 }
 
+/** Horizontal adjustment sliders for runtime log-level settings. */
+export function SlidersIcon(props: IconProps) {
+    return (
+        <Icon
+            {...props}
+            paths={["M4 6h16", "M4 12h16", "M4 18h16", "M9 4v4", "M15 10v4", "M11 16v4"]}
+        />
+    );
+}
+
 /** A play symbol for resuming blocking. */
 export function PlayIcon(props: IconProps) {
     return <Icon {...props} paths={["M7 4.5v15L19 12z"]} />;

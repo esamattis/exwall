@@ -10,7 +10,7 @@ use crate::{
     net::{self, Stack},
     policy::{Host, LocalHostname, MissingDirectory, Policy, RuleSet, load_rules},
     proxy::{HttpUpstream, Proxy, ProxyError},
-    runtime::{PolicyStore, ReloadHandle, Reloader, RulesWatcher, WatchError},
+    runtime::{LogLevelHandle, PolicyStore, ReloadHandle, Reloader, RulesWatcher, WatchError},
     telemetry::{self, AccessLogError, AccessLogTask},
     ui::{
         self, Api, RuleFiles, UiError,
@@ -249,7 +249,7 @@ fn validate(args: &ServeArgs) -> Result<(), ServeError> {
 pub async fn run(cli: &Cli, args: ServeArgs) -> Result<(), ServeError> {
     validate(&args)?;
     let config = Config::load(&cli.config)?;
-    init_logging(config.startup.log_level);
+    let log_level = init_logging(config.startup.log_level);
     // Watch before loading so no change between the two is missed.
     let watcher = if config.runtime.watch_rules {
         Some(RulesWatcher::new(&cli.rules_dir)?)
@@ -292,7 +292,14 @@ pub async fn run(cli: &Cli, args: ServeArgs) -> Result<(), ServeError> {
         );
         supervisor.spawn("DNS", async move { Ok(dns.serve(dns_udp, dns_tcp).await?) });
         if !ui_listeners.is_empty() {
-            let api = Arc::new(build_api(&config, cli, reload.clone(), &sink, store.clone()));
+            let api = Arc::new(build_api(
+                &config,
+                cli,
+                reload.clone(),
+                &sink,
+                store.clone(),
+                log_level.clone(),
+            ));
             supervisor.spawn("UI", async move { Ok(ui::serve(ui_listeners, exec, api).await?) });
         }
         supervisor.spawn("policy reloader", async move {
@@ -375,6 +382,7 @@ fn build_api(
     reload: ReloadHandle,
     sink: &telemetry::EventSink,
     policy: Arc<PolicyStore>,
+    log_level: LogLevelHandle,
 ) -> Api {
     let ui = &config.startup.ui;
     let auth = Authenticator::new(
@@ -389,6 +397,7 @@ fn build_api(
         sink.stats().clone(),
         policy,
         config.startup.access_log.clone(),
+        log_level,
     )
 }
 

@@ -98,6 +98,24 @@ impl LogLevel {
             Self::Error | Self::Critical => "error",
         }
     }
+
+    /// Collapse legacy aliases to the canonical level exposed by the runtime API.
+    pub fn canonical(self) -> Self {
+        match self {
+            Self::Critical => Self::Error,
+            other => other,
+        }
+    }
+
+    /// Return the canonical lowercase level name used in configuration and the web UI.
+    pub fn as_str(self) -> &'static str {
+        match self.canonical() {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error | Self::Critical => "error",
+        }
+    }
 }
 
 /// HTTP UI bind addresses and port, applied when the service starts.

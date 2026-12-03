@@ -21,6 +21,7 @@ import {
 } from "@tanstack/react-router";
 import { api, ApiError, hasSession, sessionKey, type HostInfo, type Session } from "./api.ts";
 import { BlockingBanner, BlockingButton, useBlockingStatus } from "./blocking.tsx";
+import { LogLevelButton } from "./log_level.tsx";
 import {
     ChevronIcon,
     CopyButton,
@@ -220,6 +221,7 @@ function AppShell() {
                         </Link>
                     </nav>
                     <div className="ml-auto flex items-center gap-3">
+                        <LogLevelButton />
                         <BlockingButton blocking={blocking} />
                         {session.data && (
                             <span className="hidden text-sm text-zinc-500 sm:inline">

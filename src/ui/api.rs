@@ -7,10 +7,10 @@ use super::{
     rules_doc::{RuleFileContents, RulesDocument, edit_document, inspect_document},
 };
 use crate::{
-    config::AccessLogConfig,
+    config::{AccessLogConfig, LogLevel},
     error::ErrorChain,
     policy::RuleSet,
-    runtime::{PolicyStore, ReloadError, ReloadHandle},
+    runtime::{LogLevelError, LogLevelHandle, PolicyStore, ReloadError, ReloadHandle},
     telemetry::{CaptureSettings, DomainStats, MAX_BODY_LIMIT_KB},
 };
 use percent_encoding::percent_decode_str;
@@ -116,12 +116,42 @@ impl<'a> AccessLogSettings<'a> {
     }
 }
 
+/// A request to change the active application log level at runtime.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogLevelRequest {
+    /// The requested log level name.
+    level: String,
+}
+
+/// The active application log level and the startup default restored on restart.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LogLevelStatus {
+    /// Currently active canonical log level.
+    level: String,
+    /// Startup log level from `config.toml`.
+    configured: String,
+}
+
+impl LogLevelStatus {
+    /// Describe the current and configured log levels.
+    fn of(handle: &LogLevelHandle) -> Self {
+        Self {
+            level: handle.current().as_str().to_owned(),
+            configured: handle.configured().as_str().to_owned(),
+        }
+    }
+}
+
 /// Server-side failures reported to clients only as a generic 500.
 #[derive(Debug, Error)]
 pub enum InternalError {
     /// Session storage failed.
     #[error("session storage")]
     Auth(#[from] AuthError),
+    /// The tracing filter could not be reloaded.
+    #[error("reload log level")]
+    LogLevel(#[from] LogLevelError),
     /// The rules directory could not be listed.
     #[error("list rules directory")]
     RulesDirectory(#[source] io::Error),
@@ -163,6 +193,9 @@ pub enum ApiError {
     /// The capture settings are malformed or the body size limit is out of range.
     #[error("Body size limit must be a whole number of KB from 1 to {MAX_BODY_LIMIT_KB}")]
     InvalidCapture,
+    /// The requested log level is missing or unrecognized.
+    #[error("Log level must be debug, info, warning, or error")]
+    InvalidLogLevel,
     /// Authentication is missing or invalid.
     #[error("Authentication required")]
     Unauthorized,
@@ -212,6 +245,7 @@ impl ApiError {
             | Self::InvalidRules
             | Self::InvalidPause
             | Self::InvalidCapture
+            | Self::InvalidLogLevel
             | Self::Validation(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound | Self::UnknownRulesFile | Self::UnknownCapture => StatusCode::NOT_FOUND,
@@ -346,6 +380,8 @@ pub struct Api {
     policy: Arc<PolicyStore>,
     /// Where the access log is written and when it is trimmed, fixed until restart.
     access_log: AccessLogConfig,
+    /// Dynamic application log-level controller.
+    log_level: LogLevelHandle,
     /// Serializes rule reads and writes.
     lock: Mutex<()>,
 }
@@ -359,6 +395,7 @@ impl Api {
         stats: DomainStats,
         policy: Arc<PolicyStore>,
         access_log: AccessLogConfig,
+        log_level: LogLevelHandle,
     ) -> Self {
         Self {
             auth,
@@ -367,6 +404,7 @@ impl Api {
             stats,
             policy,
             access_log,
+            log_level,
             lock: Mutex::new(()),
         }
     }
@@ -455,6 +493,10 @@ impl Api {
                 let _guard = self.lock.lock().await;
                 Ok(json(StatusCode::OK, &self.list_rule_files().await?))
             }
+            (Method::GET, "/api/log-level") => {
+                Ok(json(StatusCode::OK, &LogLevelStatus::of(&self.log_level)))
+            }
+            (Method::PUT, "/api/log-level") => self.set_log_level(request).await,
             (Method::GET, "/api/blocking") => {
                 Ok(json(StatusCode::OK, &BlockingStatus::of(&self.policy)))
             }
@@ -494,6 +536,26 @@ impl Api {
         self.policy.pause().pause(Duration::from_secs(pause.minutes * 60));
         tracing::warn!(minutes = pause.minutes, "blocking paused from the web UI");
         Ok(json(StatusCode::OK, &BlockingStatus::of(&self.policy)))
+    }
+
+    /// Change the active application log level until the next restart.
+    async fn set_log_level(&self, request: Request) -> Result<Response, ApiError> {
+        let update: LogLevelRequest = read_json(request).await.map_err(|error| match error {
+            BodyError::Timeout => ApiError::BodyTimeout,
+            BodyError::Invalid => ApiError::InvalidLogLevel,
+        })?;
+        let Some(level) = LogLevel::parse(&update.level).map(LogLevel::canonical) else {
+            return Err(ApiError::InvalidLogLevel);
+        };
+        let previous = self.log_level.set(level).map_err(InternalError::from)?;
+        if level != previous {
+            tracing::warn!(
+                from = previous.as_str(),
+                to = level.as_str(),
+                "log level changed from the web UI"
+            );
+        }
+        Ok(json(StatusCode::OK, &LogLevelStatus::of(&self.log_level)))
     }
 
     /// Turn capturing of HTTP headers and bodies on or off with a body size limit.
@@ -724,6 +786,7 @@ mod tests {
                 path: directory.join("access.log"),
                 ..AccessLogConfig::default()
             },
+            LogLevelHandle::detached(LogLevel::Info),
         );
         Harness {
             api,
@@ -1314,6 +1377,77 @@ mod tests {
             .response(request(Method::GET, "/api/rules", Some(("authorization", &basic)), &()))
             .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The log-level endpoint reports the configured level, applies runtime changes, and rejects unknown values.
+    #[tokio::test]
+    async fn log_level_reads_updates_and_validates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let harness = harness(temporary.path(), "secret");
+        let bearer = login(&harness.api, "secret").await;
+
+        let initial = harness
+            .api
+            .response(request(Method::GET, "/api/log-level", Some(("authorization", &bearer)), &()))
+            .await;
+        assert_eq!(initial.status(), StatusCode::OK);
+        let status: LogLevelStatus = decode(initial).await;
+        assert_eq!(
+            status,
+            LogLevelStatus {
+                level: "info".into(),
+                configured: "info".into(),
+            }
+        );
+
+        let updated = harness
+            .api
+            .response(request(
+                Method::PUT,
+                "/api/log-level",
+                Some(("authorization", &bearer)),
+                &serde_json::json!({ "level": "debug" }),
+            ))
+            .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let status: LogLevelStatus = decode(updated).await;
+        assert_eq!(
+            status,
+            LogLevelStatus {
+                level: "debug".into(),
+                configured: "info".into(),
+            }
+        );
+
+        let critical = harness
+            .api
+            .response(request(
+                Method::PUT,
+                "/api/log-level",
+                Some(("authorization", &bearer)),
+                &serde_json::json!({ "level": "critical" }),
+            ))
+            .await;
+        assert_eq!(critical.status(), StatusCode::OK);
+        let status: LogLevelStatus = decode(critical).await;
+        assert_eq!(
+            status,
+            LogLevelStatus {
+                level: "error".into(),
+                configured: "info".into(),
+            }
+        );
+
+        let invalid = harness
+            .api
+            .response(request(
+                Method::PUT,
+                "/api/log-level",
+                Some(("authorization", &bearer)),
+                &serde_json::json!({ "level": "trace" }),
+            ))
+            .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Each API error has one status and a JSON body carrying its message.
